@@ -9,6 +9,7 @@ export type { FlagKey, Flags, ProfileId }
 /** Features shown in Settings > Features. `wired` = already controls the UI. */
 export const featureMeta: { key: FlagKey; title: string; description: string; wired: boolean }[] = [
   { key: "than", title: "Than", description: "Than size label and than-based sales and stock", wired: true },
+  { key: "meter", title: "Sell cloth by the meter", description: "For a cloth shop: stock is kept as total meters, bought in thans and sold in any length such as 3.25 m. Needs Than on.", wired: true },
   { key: "recovery", title: "Recovery", description: "Daily collection screen and recovery reports", wired: true },
   { key: "cityWise", title: "City-wise analysis", description: "City on party and city-wise reports", wired: false },
   { key: "wholesalePrice", title: "Wholesale price", description: "Second price on every variant", wired: false },
@@ -33,7 +34,7 @@ const ConfigContext = createContext<ConfigValue | null>(null)
 
 export function ConfigProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<Saved>({ profile: "cloth", flags: { ...profiles.cloth.flags } })
-  applyLabels(state.flags.than)
+  applyLabels(state.flags.than, state.flags.meter)
 
   useEffect(() => {
     let alive = true

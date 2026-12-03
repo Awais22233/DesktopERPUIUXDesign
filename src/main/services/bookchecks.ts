@@ -80,10 +80,10 @@ export function bookChecks(db: DB): BookCheckResult {
   const checks: [string, string, string][] = [
     ["sale", "SELECT COALESCE(-SUM(qty_delta),0) v FROM stock_movements WHERE type='sale'", "SELECT COALESCE(SUM(qty),0) v FROM sale_lines"],
     ["sale void", "SELECT COALESCE(SUM(qty_delta),0) v FROM stock_movements WHERE type='sale_void'", "SELECT COALESCE(SUM(l.qty),0) v FROM sale_lines l JOIN sales s ON s.id=l.sale_id WHERE s.status='void'"],
-    ["purchase", "SELECT COALESCE(SUM(qty_delta),0) v FROM stock_movements WHERE type='purchase'", "SELECT COALESCE(SUM(qty),0) v FROM purchase_lines"],
-    ["purchase void", "SELECT COALESCE(-SUM(qty_delta),0) v FROM stock_movements WHERE type='purchase_void'", "SELECT COALESCE(SUM(l.qty),0) v FROM purchase_lines l JOIN purchases p ON p.id=l.purchase_id WHERE p.status='void'"],
+    ["purchase", "SELECT COALESCE(SUM(qty_delta),0) v FROM stock_movements WHERE type='purchase'", "SELECT COALESCE(SUM(CASE WHEN v.unit='meter' THEN l.qty * COALESCE(l.length_tenths,0) * 10 ELSE l.qty END),0) v FROM purchase_lines l JOIN variants v ON v.id=l.variant_id"],
+    ["purchase void", "SELECT COALESCE(-SUM(qty_delta),0) v FROM stock_movements WHERE type='purchase_void'", "SELECT COALESCE(SUM(CASE WHEN v.unit='meter' THEN l.qty * COALESCE(l.length_tenths,0) * 10 ELSE l.qty END),0) v FROM purchase_lines l JOIN variants v ON v.id=l.variant_id JOIN purchases p ON p.id=l.purchase_id WHERE p.status='void'"],
     ["sale return", "SELECT COALESCE(SUM(qty_delta),0) v FROM stock_movements WHERE type='sale_return'", "SELECT COALESCE(SUM(qty),0) v FROM sale_return_lines"],
-    ["purchase return", "SELECT COALESCE(-SUM(qty_delta),0) v FROM stock_movements WHERE type='purchase_return'", "SELECT COALESCE(SUM(qty),0) v FROM purchase_return_lines"],
+    ["purchase return", "SELECT COALESCE(-SUM(qty_delta),0) v FROM stock_movements WHERE type='purchase_return'", "SELECT COALESCE(SUM(CASE WHEN v.unit='meter' THEN r.qty * COALESCE(l.length_tenths,0) * 10 ELSE r.qty END),0) v FROM purchase_return_lines r JOIN purchase_lines l ON l.id=r.purchase_line_id JOIN variants v ON v.id=r.variant_id"],
   ]
   for (const [name, a, b] of checks) {
     const x = one(a)

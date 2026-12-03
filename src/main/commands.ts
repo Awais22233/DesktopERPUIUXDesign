@@ -14,7 +14,7 @@ import { adjustStock, postOpeningAccountBalance, postOpeningPartyBalance, postOp
 import { postPurchase, renumberPurchase, voidPurchase } from "./services/purchases"
 import { postExchange, postPurchaseReturn, postSaleReturn } from "./services/returns"
 import { postSale, voidSale, suggestInvoiceNo, renumberSale } from "./services/sales"
-import { perThan, toTenths, variantForLength } from "./services/meters"
+import { countQty, isMeterVariant, perThan, stockDelta, stockQty, toCm, toTenths, variantForLength } from "./services/meters"
 import { bizDate, buildSnapshot } from "./services/snapshot"
 import { inventorySummary, listDocs, listMovements, listProducts } from "./services/lists"
 import { ledgerView } from "./services/ledger"
@@ -86,6 +86,13 @@ function docId(db: DB, table: "sales" | "purchases", no: string): number {
   const r = db.prepare(`SELECT id FROM ${table} WHERE ${col} = ?`).get(no) as { id: number } | undefined
   if (!r) throw new AppError("NOT_FOUND", `${no} was not found`)
   return r.id
+}
+
+/** Meters typed on a return of a product kept as total meters -> centimeters; any other product stays a whole count. */
+function saleLineQty(db: DB, lineId: number, typed: number): number {
+  const l = db.prepare("SELECT variant_id FROM sale_lines WHERE id = ?").get(lineId) as { variant_id: number } | undefined
+  if (!l) throw new AppError("NOT_FOUND", "That line is not on this invoice")
+  return stockQty(db, l.variant_id, typed)
 }
 
 function lineMap(db: DB, kind: "sale" | "purchase", docIdNum: number): Map<number, number> {
@@ -162,7 +169,7 @@ export function createCommands(ctx: Ctx): Required<Handlers> {
       const res = postSale(d, a, {
         partyId: idNumber(p.partyId),
         ts: stamp(d, p.date),
-        lines: p.lines.map((l) => ({ variantId: idNumber(l.productId), qty: l.qty, rate: optPaisa(l.rate), discount: optPaisa(l.discount) })),
+        lines: p.lines.map((l) => ({ variantId: idNumber(l.productId), qty: stockQty(d, idNumber(l.productId), l.qty), rate: optPaisa(l.rate), discount: optPaisa(l.discount) })),
         extraDiscount: optPaisa(p.discount),
         payments: payments(d, p.payments),
         notes: p.notes,
@@ -245,10 +252,10 @@ export function createCommands(ctx: Ctx): Required<Handlers> {
       return null
     },
     "stock:adjust": (p) => {
-      adjustStock(db(), actor(), { variantId: idNumber(p.productId), qtyDelta: p.quantity, reason: p.reason + (p.notes ? ` · ${p.notes}` : ""), type: p.damage ? "damage" : undefined })
+      adjustStock(db(), actor(), { variantId: idNumber(p.productId), qtyDelta: stockDelta(db(), idNumber(p.productId), p.quantity), reason: p.reason + (p.notes ? ` · ${p.notes}` : ""), type: p.damage ? "damage" : undefined })
       return null
     },
-    "stock:count": (p) => ({ adjusted: postStockCount(db(), actor(), { lines: p.lines.map((l) => ({ variantId: idNumber(l.productId), countedQty: l.counted })), note: p.note }).adjusted }),
+    "stock:count": (p) => ({ adjusted: postStockCount(db(), actor(), { lines: p.lines.map((l) => ({ variantId: idNumber(l.productId), countedQty: countQty(db(), idNumber(l.productId), l.counted) })), note: p.note }).adjusted }),
     "opening:party": (p) => (postOpeningPartyBalance(db(), actor(), { kind: p.kind, partyId: idNumber(p.id), amount: paisa(p.amount) }), null),
     "opening:account": (p) => (postOpeningAccountBalance(db(), actor(), { accountId: accountId(db(), p.account), amount: paisa(p.amount) }), null),
     "opening:stock": (p) => {
@@ -259,7 +266,11 @@ export function createCommands(ctx: Ctx): Required<Handlers> {
         const tenths = p.length === undefined ? null : toTenths(p.length)
         const variantId = tenths === null ? idNumber(p.productId) : variantForLength(d, idNumber(p.productId), tenths)
         const len = (d.prepare("SELECT length_tenths FROM variants WHERE id = ?").get(variantId) as { length_tenths: number | null }).length_tenths
-        postOpeningStock(d, a, { variantId, qty: p.qty, unitCost: len === null ? paisa(p.cost) : perThan(paisa(p.cost), len) })
+        if (isMeterVariant(d, variantId)) {
+          // a product kept as total meters: qty and cost are per meter, stock is kept in centimeters with the exact value
+          const cm = toCm(p.qty)
+          postOpeningStock(d, a, { variantId, qty: cm, unitCost: Math.round(paisa(p.cost) / 100), value: Math.round((paisa(p.cost) * cm) / 100) })
+        } else postOpeningStock(d, a, { variantId, qty: p.qty, unitCost: len === null ? paisa(p.cost) : perThan(paisa(p.cost), len) })
       })
       return null
     },
@@ -304,7 +315,7 @@ export function createCommands(ctx: Ctx): Required<Handlers> {
       const lines = Object.entries(p.quantities).filter(([, q]) => q > 0).map(([pid, qty]) => {
         const lid = map.get(idNumber(pid))
         if (!lid) throw new AppError("NOT_FOUND", "That item is not on this invoice")
-        return { saleLineId: lid, qty, damaged: !!p.damaged }
+        return { saleLineId: lid, qty: saleLineQty(d, lid, qty), damaged: !!p.damaged }
       })
       const r = postSaleReturn(d, actor(), { saleId, lines, settlement: p.settlement, accountId: p.account ? accountId(d, p.account) : undefined, refundAmount: optPaisa(p.refund), reason: p.reason })
       return { id: r.returnNo, total: r.total / 100 }
@@ -328,11 +339,11 @@ export function createCommands(ctx: Ctx): Required<Handlers> {
       const lines = Object.entries(p.quantities).filter(([, q]) => q > 0).map(([pid, qty]) => {
         const lid = map.get(idNumber(pid))
         if (!lid) throw new AppError("NOT_FOUND", "That item is not on this invoice")
-        return { saleLineId: lid, qty }
+        return { saleLineId: lid, qty: saleLineQty(d, lid, qty) }
       })
       const r = postExchange(d, actor(), {
         ret: { saleId, lines },
-        sale: { partyId: idNumber(p.partyId), lines: p.lines.map((l) => ({ variantId: idNumber(l.productId), qty: l.qty, rate: optPaisa(l.rate), discount: optPaisa(l.discount) })), payments: payments(d, p.payments) },
+        sale: { partyId: idNumber(p.partyId), lines: p.lines.map((l) => ({ variantId: idNumber(l.productId), qty: stockQty(d, idNumber(l.productId), l.qty), rate: optPaisa(l.rate), discount: optPaisa(l.discount) })), payments: payments(d, p.payments) },
       })
       return { returnId: r.ret.returnNo, invoice: r.sale.invoiceNo }
     },

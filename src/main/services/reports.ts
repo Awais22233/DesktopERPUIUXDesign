@@ -69,9 +69,9 @@ function runReportRaw(db: DB, q: ReportRequest): ReportResult {
     case "Sales by City":
       return grouped(all(`SELECT COALESCE(c.name,'No city') k, COUNT(*) n, SUM(s.total) v, SUM(s.paid) p FROM sales s JOIN parties p ON p.id=s.party_id LEFT JOIN cities c ON c.id=p.city_id WHERE s.status='completed' AND s.ts>=? AND s.ts<? AND COALESCE(c.name,'No city') LIKE ? GROUP BY c.id ORDER BY v DESC`, from, to, like), "City", "Sales by city")
     case "Sales by Company":
-      return linesGrouped(all(`SELECT co.name k, SUM(l.qty) n, SUM(l.line_total) v FROM sale_lines l JOIN sales s ON s.id=l.sale_id JOIN variants v ON v.id=l.variant_id JOIN items i ON i.id=v.item_id JOIN companies co ON co.id=i.company_id WHERE s.status='completed' AND s.ts>=? AND s.ts<? AND co.name LIKE ? GROUP BY co.id ORDER BY v DESC`, from, to, like), "Company", "sale")
+      return linesGrouped(all(`SELECT co.name k, SUM(CASE WHEN v.unit='meter' THEN l.qty/100.0 ELSE l.qty END) n, SUM(l.line_total) v FROM sale_lines l JOIN sales s ON s.id=l.sale_id JOIN variants v ON v.id=l.variant_id JOIN items i ON i.id=v.item_id JOIN companies co ON co.id=i.company_id WHERE s.status='completed' AND s.ts>=? AND s.ts<? AND co.name LIKE ? GROUP BY co.id ORDER BY v DESC`, from, to, like), "Company", "sale")
     case "Sales by Article":
-      return linesGrouped(all(`SELECT i.name || COALESCE(' ' || v.color,'') k, SUM(l.qty) n, SUM(l.line_total) v FROM sale_lines l JOIN sales s ON s.id=l.sale_id JOIN variants v ON v.id=l.variant_id JOIN items i ON i.id=v.item_id WHERE s.status='completed' AND s.ts>=? AND s.ts<? AND i.name LIKE ? GROUP BY v.id ORDER BY v DESC`, from, to, like), "Article", "sale")
+      return linesGrouped(all(`SELECT i.name || COALESCE(' ' || v.color,'') k, SUM(CASE WHEN v.unit='meter' THEN l.qty/100.0 ELSE l.qty END) n, SUM(l.line_total) v FROM sale_lines l JOIN sales s ON s.id=l.sale_id JOIN variants v ON v.id=l.variant_id JOIN items i ON i.id=v.item_id WHERE s.status='completed' AND s.ts>=? AND s.ts<? AND i.name LIKE ? GROUP BY v.id ORDER BY v DESC`, from, to, like), "Article", "sale")
     case "Sales by User":
       return grouped(all(`SELECT COALESCE(u.display_name,'System') k, COUNT(*) n, SUM(s.total) v, SUM(s.paid) p FROM sales s LEFT JOIN users u ON u.id=s.user_id WHERE s.status='completed' AND s.ts>=? AND s.ts<? AND COALESCE(u.display_name,'System') LIKE ? GROUP BY s.user_id ORDER BY v DESC`, from, to, like), "User", "Sales by user")
 
@@ -97,11 +97,13 @@ function runReportRaw(db: DB, q: ReportRequest): ReportResult {
     case "Stock Valuation":
     case "Low Stock":
     case "Out of Stock": {
-      const rows = all(`SELECT i.name article, COALESCE(v.color,'') color, COALESCE(v.size_label,'') size, co.name company, COALESCE(sl.qty,0) qty, COALESCE(sl.avg_cost,0) cost, v.length_tenths lt, v.min_stock mn FROM variants v JOIN items i ON i.id=v.item_id JOIN companies co ON co.id=i.company_id LEFT JOIN stock_levels sl ON sl.variant_id=v.id WHERE v.active=1 AND co.name LIKE ? ORDER BY co.name, i.name, v.color`, like)
+      const rows = all(`SELECT i.name article, COALESCE(v.color,'') color, COALESCE(v.size_label,'') size, co.name company, COALESCE(sl.qty,0) qty, COALESCE(sl.avg_cost,0) cost, COALESCE(sl.value,0) sv, v.unit unit, v.length_tenths lt, v.min_stock mn FROM variants v JOIN items i ON i.id=v.item_id JOIN companies co ON co.id=i.company_id LEFT JOIN stock_levels sl ON sl.variant_id=v.id WHERE v.active=1 AND co.name LIKE ? ORDER BY co.name, i.name, v.color`, like)
+        // a product kept as total meters is held in centimeters: the report shows meters and its exact value
+        .map((x): Record<string, any> => (x.unit === "meter" ? { ...x, qty: x.qty / 100, mn: x.mn / 100, val: Math.max(0, x.sv), cost: x.qty > 0 ? Math.round((x.sv * 100) / x.qty) : 0, perMeter: true } : { ...x, val: Math.max(0, x.qty) * x.cost }))
         .filter((x) => (q.name === "Low Stock" ? x.qty > 0 && x.qty <= x.mn : q.name === "Out of Stock" ? x.qty <= 0 : true))
-      const value = rows.reduce((s, x) => s + Math.max(0, x.qty) * x.cost, 0)
-      const byMeter = rows.some((x) => x.lt)
-      const meters = (x: Record<string, any>) => (x.lt ? Math.round((Math.max(0, x.qty) * x.lt) / 10 * 10) / 10 : 0)
+      const value = rows.reduce((s, x) => s + x.val, 0)
+      const byMeter = rows.some((x) => x.lt || x.perMeter)
+      const meters = (x: Record<string, any>) => (x.perMeter ? Math.max(0, x.qty) : x.lt ? Math.round((Math.max(0, x.qty) * x.lt) / 10 * 10) / 10 : 0)
       const base = [text("company", "Company"), text("article", "Article"), text("color", "Variant"), text("size", "Size"), num("qty", "In stock"), ...(byMeter ? [num("meters", "Meters")] : [])]
       const units = byMeter
         ? { label: "Meters in stock", value: Math.round(rows.reduce((s, x) => s + meters(x), 0) * 10) / 10, kind: "number" as const }
@@ -110,12 +112,12 @@ function runReportRaw(db: DB, q: ReportRequest): ReportResult {
       if (!showProfit) return result(base, rows.map(lineOf), [{ label: "Items listed", value: rows.length, kind: "number" }, units])
       return result(
         [...base, money("cost", "Average cost"), money("value", "Stock value")],
-        rows.map((x) => ({ ...lineOf(x), cost: r(x.lt ? (x.cost * 10) / x.lt : x.cost), value: r(Math.max(0, x.qty) * x.cost) })),
+        rows.map((x) => ({ ...lineOf(x), cost: r(x.lt && !x.perMeter ? (x.cost * 10) / x.lt : x.cost), value: r(x.val) })),
         [{ label: "Stock value", value: r(value) }, { label: "Items listed", value: rows.length, kind: "number" }, units],
       )
     }
     case "Stock Movement": {
-      const rows = all(`SELECT m.ts, m.type, m.qty_delta, m.unit_cost, m.source_type, m.source_id, m.note, i.name || COALESCE(' ' || v.color,'') product FROM stock_movements m JOIN variants v ON v.id=m.variant_id JOIN items i ON i.id=v.item_id WHERE m.ts>=? AND m.ts<? AND i.name LIKE ? ORDER BY m.ts DESC, m.id DESC LIMIT 5000`, from, to, like)
+      const rows = all(`SELECT m.ts, m.type, CASE WHEN v.unit='meter' THEN m.qty_delta/100.0 ELSE m.qty_delta END qty_delta, m.unit_cost, m.source_type, m.source_id, m.note, i.name || COALESCE(' ' || v.color,'') product FROM stock_movements m JOIN variants v ON v.id=m.variant_id JOIN items i ON i.id=v.item_id WHERE m.ts>=? AND m.ts<? AND i.name LIKE ? ORDER BY m.ts DESC, m.id DESC LIMIT 5000`, from, to, like)
       return result(
         [text("date", "Date"), text("ref", "Reference"), text("product", "Product"), text("type", "Type"), num("qty", "Quantity"), text("note", "Note")],
         rows.map((x) => ({ date: d(x.ts), ref: docLabel(db, x.source_type, x.source_id), product: x.product, type: x.type.replace(/_/g, " "), qty: x.qty_delta, note: x.note ?? "" })),
@@ -123,7 +125,7 @@ function runReportRaw(db: DB, q: ReportRequest): ReportResult {
       )
     }
     case "Stock Adjustments": {
-      const rows = all(`SELECT m.ts, m.qty_delta, m.type, m.note, u.display_name usr, i.name || COALESCE(' ' || v.color,'') product FROM stock_movements m JOIN variants v ON v.id=m.variant_id JOIN items i ON i.id=v.item_id LEFT JOIN users u ON u.id=m.user_id WHERE m.type IN ('adjustment_in','adjustment_out','damage') AND m.ts>=? AND m.ts<? ORDER BY m.ts DESC`, from, to)
+      const rows = all(`SELECT m.ts, CASE WHEN v.unit='meter' THEN m.qty_delta/100.0 ELSE m.qty_delta END qty_delta, m.type, m.note, u.display_name usr, i.name || COALESCE(' ' || v.color,'') product FROM stock_movements m JOIN variants v ON v.id=m.variant_id JOIN items i ON i.id=v.item_id LEFT JOIN users u ON u.id=m.user_id WHERE m.type IN ('adjustment_in','adjustment_out','damage') AND m.ts>=? AND m.ts<? ORDER BY m.ts DESC`, from, to)
       return result(
         [text("date", "Date"), text("product", "Product"), text("type", "Type"), num("qty", "Quantity"), text("note", "Reason"), text("user", "By")],
         rows.map((x) => ({ date: d(x.ts), product: x.product, type: x.type === "damage" ? "Damage" : "Adjustment", qty: x.qty_delta, note: x.note ?? "", user: x.usr ?? "" })),

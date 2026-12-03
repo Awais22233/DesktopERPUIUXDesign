@@ -57,3 +57,50 @@ export function variantForLength(db: DB, variantId: number, tenths: number): num
       .run(lengthLabel(tenths), tenths, base.id).lastInsertRowid,
   )
 }
+
+// ----- retail cloth: a product kept as total meters --------------------------------------------------
+// A variant whose unit is "meter" keeps its stock in whole centimeters (3.25 m = 325), so every stock figure stays an integer.
+// Its sale price is per meter and must be a whole number of rupees: then the price of one centimeter is a whole number of paisa
+// and "quantity x rate" is exact. The people typing see and enter meters; centimeters never leave the database layer.
+export const CM_PER_M = 100
+
+/** Meters typed by a person (two decimals at most) to whole centimeters. */
+export function toCm(meters: number): number {
+  const c = Math.round(meters * CM_PER_M)
+  if (!Number.isFinite(meters) || Math.abs(meters * CM_PER_M - c) > 1e-6) throw new AppError("VALIDATION", "Meters can have only two decimals, e.g. 3.25")
+  if (c <= 0 || c > 100_000_000) throw new AppError("VALIDATION", "Meters must be between 0.01 and 1,000,000")
+  return c
+}
+
+/** 325 -> "3.25", 300 -> "3", 350 -> "3.5" */
+export const fmtCm = (cm: number) => String(Math.round(cm) / CM_PER_M)
+
+export function isMeterVariant(db: DB, variantId: number): boolean {
+  const v = db.prepare("SELECT unit FROM variants WHERE id = ?").get(variantId) as { unit: string } | undefined
+  return v?.unit === "meter"
+}
+
+/** What a person typed as a quantity -> the whole number kept in stock: meters become centimeters, everything else must be whole. */
+export function stockQty(db: DB, variantId: number, typed: number): number {
+  if (isMeterVariant(db, variantId)) return toCm(typed)
+  if (!Number.isInteger(typed) || typed <= 0) throw new AppError("VALIDATION", "Quantity must be a whole number greater than zero")
+  return typed
+}
+
+/** Same, for a movement that may be negative (stock adjustment / count difference). Zero stays zero. */
+export function stockDelta(db: DB, variantId: number, typed: number): number {
+  if (!isMeterVariant(db, variantId)) return typed
+  return typed < 0 ? -toCm(-typed) : typed === 0 ? 0 : toCm(typed)
+}
+
+/** Paisa per centimeter from paisa per meter; refused unless it is whole rupees per meter. */
+export function ratePerCm(paisaPerMeter: number): number {
+  if (!Number.isSafeInteger(paisaPerMeter) || paisaPerMeter % 100 !== 0) throw new AppError("VALIDATION", "A meter price must be in whole rupees, e.g. 450")
+  return paisaPerMeter / 100
+}
+
+/** A counted quantity: zero is allowed (nothing left); meters become centimeters. */
+export function countQty(db: DB, variantId: number, typed: number): number {
+  if (typed === 0) return 0
+  return isMeterVariant(db, variantId) ? toCm(typed) : typed
+}

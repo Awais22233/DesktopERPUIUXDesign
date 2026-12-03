@@ -8,7 +8,7 @@ import { postMovement } from "./stock"
 import { addAccountEntry, addLedgerEntry } from "./posting"
 import { assertNumberChangeAllowed, resolveTimestamp } from "./policy"
 import type { PaymentInput } from "./sales"
-import { perThan, toTenths, variantForLength } from "./meters"
+import { isMeterVariant, perThan, toTenths, variantForLength } from "./meters"
 
 export interface PurchaseLineInput {
   variantId: number
@@ -74,15 +74,22 @@ export function postPurchase(db: DB, actor: Actor, input: PurchaseInput): Purcha
       if (!Number.isInteger(l.qty) || l.qty <= 0) throw new AppError("VALIDATION", "Quantity must be a whole number greater than zero")
       if (!Number.isSafeInteger(l.rate) || l.rate < 0) throw new AppError("VALIDATION", "Invalid rate")
       let variantId = l.variantId
-      if (l.lengthMeters !== undefined) variantId = variantForLength(db, variantId, toTenths(l.lengthMeters))
-      const len = (db.prepare("SELECT length_tenths FROM variants WHERE id = ?").get(variantId) as { length_tenths: number | null } | undefined)?.length_tenths ?? null
+      // A product kept as total meters is bought in thans too: the length typed on the line adds to its meters, it does not make a new variant.
+      const meterStock = isMeterVariant(db, variantId)
+      if (meterStock && l.lengthMeters === undefined) throw new AppError("VALIDATION", "Enter the length (meters) of every than")
+      if (!meterStock && l.lengthMeters !== undefined) variantId = variantForLength(db, variantId, toTenths(l.lengthMeters))
+      const len = meterStock
+        ? toTenths(l.lengthMeters as number)
+        : ((db.prepare("SELECT length_tenths FROM variants WHERE id = ?").get(variantId) as { length_tenths: number | null } | undefined)?.length_tenths ?? null)
+      // what goes into stock: whole centimeters for a meter product (than x length), the same count as the line otherwise
+      const stockQty = meterStock ? l.qty * (len as number) * 10 : l.qty
       // with a length the rate typed is per meter; the amount is than x length x rate
       const rateM = len === null ? null : l.rate
       const rate = len === null ? l.rate : perThan(l.rate, len)
       const gross = lineAmount(rate, l.qty)
       const discount = l.discount ?? 0
       if (!Number.isSafeInteger(discount) || discount < 0 || discount > gross) throw new AppError("VALIDATION", "Invalid line discount")
-      return { ...l, variantId, rate, rateM, len, discount, gross, lineTotal: gross - discount }
+      return { ...l, variantId, rate, rateM, len, stockQty, discount, gross, lineTotal: gross - discount }
     })
     const subtotal = lines.reduce((s, l) => s + l.gross, 0)
     const lineDiscounts = lines.reduce((s, l) => s + l.discount, 0)
@@ -129,8 +136,8 @@ export function postPurchase(db: DB, actor: Actor, input: PurchaseInput): Purcha
       db.prepare("UPDATE variants SET purchase_price = ? WHERE id = ?").run(l.rateM ?? l.rate, l.variantId)
       postMovement(db, {
         variantId: l.variantId,
-        qtyDelta: l.qty,
-        unitCost: Math.round(value / l.qty),
+        qtyDelta: l.stockQty,
+        unitCost: Math.round(value / l.stockQty),
         value,
         type: "purchase",
         sourceType: "purchase",
@@ -169,10 +176,10 @@ export function voidPurchase(db: DB, actor: Actor, purchaseId: number, reason: s
     }
     const ts = new Date().toISOString()
 
-    const lines = db.prepare("SELECT variant_id, qty, batch_id FROM purchase_lines WHERE purchase_id = ?").all(purchaseId) as { variant_id: number; qty: number; batch_id: number | null }[]
+    const lines = db.prepare("SELECT variant_id, qty, batch_id, length_tenths FROM purchase_lines WHERE purchase_id = ?").all(purchaseId) as { variant_id: number; qty: number; batch_id: number | null; length_tenths: number | null }[]
     for (const l of lines) {
       // Fails with INSUFFICIENT_STOCK if the goods were already sold; the whole void then rolls back.
-      postMovement(db, { variantId: l.variant_id, qtyDelta: -l.qty, batchId: l.batch_id, type: "purchase_void", sourceType: "purchase", sourceId: purchaseId, note: reason, userId: actor.userId, ts })
+      postMovement(db, { variantId: l.variant_id, qtyDelta: -(isMeterVariant(db, l.variant_id) ? l.qty * (l.length_tenths ?? 0) * 10 : l.qty), batchId: l.batch_id, type: "purchase_void", sourceType: "purchase", sourceId: purchaseId, note: reason, userId: actor.userId, ts })
     }
     addLedgerEntry(db, { ts, partyKind: "supplier", partyId: p.supplier_id, debit: p.total, kind: "purchase_void", sourceType: "purchase", sourceId: purchaseId, description: `Void ${p.purchase_no}`, userId: actor.userId })
     if (p.paid > 0) {

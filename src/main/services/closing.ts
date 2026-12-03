@@ -3,6 +3,7 @@ import { AppError } from "@core/errors"
 import { requirePermission, type Actor } from "@core/permissions"
 import { audit, getSetting, tx } from "../db/util"
 import { postMovement } from "./stock"
+import { isMeterVariant } from "./meters"
 
 /** Start of a business day (local midnight) as a UTC instant, using the configured timezone offset. */
 export function dayRange(db: DB, businessDate: string): { from: string; to: string } {
@@ -43,15 +44,17 @@ export function postStockCount(db: DB, actor: Actor, input: { lines: { variantId
     let adjusted = 0
     for (const l of input.lines) {
       if (!Number.isInteger(l.countedQty) || l.countedQty < 0) throw new AppError("VALIDATION", "Counted quantity must be a whole number, zero or more")
-      const level = db.prepare("SELECT qty, avg_cost FROM stock_levels WHERE variant_id = ?").get(l.variantId) as { qty: number; avg_cost: number } | undefined
+      const level = db.prepare("SELECT qty, avg_cost, value FROM stock_levels WHERE variant_id = ?").get(l.variantId) as { qty: number; avg_cost: number; value: number } | undefined
       const system = level?.qty ?? 0
       db.prepare("INSERT INTO stock_count_lines(count_id, variant_id, system_qty, counted_qty) VALUES (?,?,?,?)").run(countId, l.variantId, system, l.countedQty)
       const diff = l.countedQty - system
       if (diff !== 0) {
+        const exact = diff > 0 && level && level.qty > 0 && level.value !== undefined && isMeterVariant(db, l.variantId) ? Math.round((level.value * diff) / level.qty) : undefined
         postMovement(db, {
           variantId: l.variantId,
           qtyDelta: diff,
           unitCost: diff > 0 ? (level?.avg_cost ?? 0) : undefined,
+          value: exact,
           type: diff > 0 ? "adjustment_in" : "adjustment_out",
           sourceType: "stock_count",
           sourceId: countId,

@@ -3,6 +3,7 @@ import { AppError } from "@core/errors"
 import { can, requirePermission, type Actor } from "@core/permissions"
 import { audit, getSetting, nextDocNo, tx } from "../db/util"
 import { postMovement } from "./stock"
+import { isMeterVariant } from "./meters"
 import { addAccountEntry, addLedgerEntry } from "./posting"
 import { postSale, type SaleInput, type SaleResult } from "./sales"
 
@@ -155,15 +156,17 @@ export function postPurchaseReturn(db: DB, actor: Actor, input: PurchaseReturnIn
 
     const prepared = input.lines.map((l) => {
       if (!Number.isInteger(l.qty) || l.qty <= 0) throw new AppError("VALIDATION", "Return quantity must be a whole number greater than zero")
-      const pl = db.prepare("SELECT id, variant_id, qty, line_total, batch_id FROM purchase_lines WHERE id = ? AND purchase_id = ?").get(l.purchaseLineId, p.id) as
-        | { id: number; variant_id: number; qty: number; line_total: number; batch_id: number | null }
+      const pl = db.prepare("SELECT id, variant_id, qty, line_total, batch_id, length_tenths FROM purchase_lines WHERE id = ? AND purchase_id = ?").get(l.purchaseLineId, p.id) as
+        | { id: number; variant_id: number; qty: number; line_total: number; batch_id: number | null; length_tenths: number | null }
         | undefined
       if (!pl) throw new AppError("NOT_FOUND", "Purchase line not found")
       const done = db.prepare("SELECT COALESCE(SUM(qty),0) q, COALESCE(SUM(amount),0) a FROM purchase_return_lines WHERE purchase_line_id = ?").get(pl.id) as { q: number; a: number }
       if (l.qty > pl.qty - done.q) throw new AppError("VALIDATION", `Only ${pl.qty - done.q} can still be returned for this item`)
       const remaining = pl.line_total - done.a
       const amount = l.qty === pl.qty - done.q ? remaining : Math.min(Math.round((pl.line_total * l.qty) / pl.qty), remaining)
-      return { purchaseLineId: pl.id, variantId: pl.variant_id, qty: l.qty, amount, batchId: pl.batch_id }
+      // thans on the bill; a product kept as total meters leaves stock as the meters in those thans
+      const stockQty = isMeterVariant(db, pl.variant_id) ? l.qty * (pl.length_tenths ?? 0) * 10 : l.qty
+      return { purchaseLineId: pl.id, variantId: pl.variant_id, qty: l.qty, stockQty, amount, batchId: pl.batch_id }
     })
     const total = prepared.reduce((s, l) => s + l.amount, 0)
     if (total <= 0) throw new AppError("VALIDATION", "The return value must be greater than zero")
@@ -186,7 +189,7 @@ export function postPurchaseReturn(db: DB, actor: Actor, input: PurchaseReturnIn
     )
     for (const l of prepared) {
       // Fails with INSUFFICIENT_STOCK if the goods were already sold; the whole return then rolls back.
-      postMovement(db, { variantId: l.variantId, qtyDelta: -l.qty, batchId: l.batchId, type: "purchase_return", sourceType: "purchase_return", sourceId: returnId, note: p.purchase_no, userId: actor.userId, ts })
+      postMovement(db, { variantId: l.variantId, qtyDelta: -l.stockQty, batchId: l.batchId, type: "purchase_return", sourceType: "purchase_return", sourceId: returnId, note: p.purchase_no, userId: actor.userId, ts })
       db.prepare("INSERT INTO purchase_return_lines(return_id, purchase_line_id, variant_id, qty, amount) VALUES (?,?,?,?,?)").run(returnId, l.purchaseLineId, l.variantId, l.qty, l.amount)
     }
     addLedgerEntry(db, { ts, partyKind: "supplier", partyId: p.supplier_id, debit: total, kind: "purchase_return", sourceType: "purchase_return", sourceId: returnId, description: `Return ${returnNo} (${p.purchase_no})`, userId: actor.userId })

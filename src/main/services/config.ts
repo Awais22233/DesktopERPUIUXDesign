@@ -43,6 +43,8 @@ export function featureInUse(db: DB, flag: FlagKey): boolean {
       return has("SELECT 1 FROM payments WHERE kind='customer_receipt' LIMIT 1")
     case "than":
       return has("SELECT 1 FROM variants WHERE size_label IS NOT NULL LIMIT 1")
+    case "meter":
+      return has("SELECT 1 FROM variants WHERE unit = 'meter' LIMIT 1")
     case "barcode":
       return has("SELECT 1 FROM variants WHERE barcode IS NOT NULL LIMIT 1")
     case "batch":

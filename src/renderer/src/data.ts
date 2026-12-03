@@ -18,8 +18,10 @@ export const setToday = (v: string) => {
 
 /** Words for the unit of sale. "Than" in a cloth business; "piece" otherwise. Set from the feature flags. */
 export const L = { unit: "Than", units: "Thans", size: "Than size", rate: "Rate / Than", perUnit: "per Than" }
-export function applyLabels(thanOn: boolean): void {
-  if (thanOn) Object.assign(L, { unit: "Than", units: "Thans", size: "Than size", rate: "Rate / Than", perUnit: "per Than" })
+export function applyLabels(thanOn: boolean, meterShop = false): void {
+  // a shop that sells cloth by the meter counts and prices in meters, not thans
+  if (thanOn && meterShop) Object.assign(L, { unit: "Meter", units: "Meters", size: "Size", rate: "Rate / meter", perUnit: "per meter" })
+  else if (thanOn) Object.assign(L, { unit: "Than", units: "Thans", size: "Than size", rate: "Rate / Than", perUnit: "per Than" })
   else Object.assign(L, { unit: "Piece", units: "Pieces", size: "Size", rate: "Rate / piece", perUnit: "per piece" })
 }
 

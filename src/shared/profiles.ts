@@ -1,17 +1,17 @@
 export type ProfileId = "cloth" | "cosmetics"
-export type FlagKey = "than" | "recovery" | "cityWise" | "wholesalePrice" | "barcode" | "batch" | "expiry" | "profit"
+export type FlagKey = "than" | "recovery" | "cityWise" | "wholesalePrice" | "barcode" | "batch" | "expiry" | "profit" | "meter"
 export type Flags = Record<FlagKey, boolean>
 
-export const FLAG_KEYS: FlagKey[] = ["than", "recovery", "cityWise", "wholesalePrice", "barcode", "batch", "expiry", "profit"]
+export const FLAG_KEYS: FlagKey[] = ["than", "recovery", "cityWise", "wholesalePrice", "barcode", "batch", "expiry", "profit", "meter"]
 
 export const profiles: Record<ProfileId, { name: string; flags: Flags }> = {
   cloth: {
     name: "Cloth Wholesale",
-    flags: { than: true, recovery: true, cityWise: true, wholesalePrice: true, barcode: false, batch: false, expiry: false, profit: false },
+    flags: { than: true, recovery: true, cityWise: true, wholesalePrice: true, barcode: false, batch: false, expiry: false, profit: false, meter: false },
   },
   cosmetics: {
     name: "Cosmetics",
-    flags: { than: false, recovery: true, cityWise: false, wholesalePrice: false, barcode: true, batch: true, expiry: true, profit: true },
+    flags: { than: false, recovery: true, cityWise: false, wholesalePrice: false, barcode: true, batch: true, expiry: true, profit: true, meter: false },
   },
 }
 

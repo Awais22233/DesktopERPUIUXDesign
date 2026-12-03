@@ -4,7 +4,8 @@ import { requirePermission, type Actor } from "@core/permissions"
 import { audit, tx } from "../db/util"
 import { ensureColour } from "./colours"
 import { postMovement } from "./stock"
-import { lengthLabel, perThan, toTenths, variantForLength } from "./meters"
+import { CM_PER_M, lengthLabel, perThan, ratePerCm, toCm, toTenths, variantForLength } from "./meters"
+import { isFlagEnabled } from "./policy"
 import { addAccountEntry, addLedgerEntry } from "./posting"
 import { staffForBill } from "./staff"
 
@@ -149,6 +150,16 @@ export function saveProduct(db: DB, actor: Actor, f: ProductForm): number {
   if (f.wholesalePrice != null && (!Number.isSafeInteger(f.wholesalePrice) || f.wholesalePrice < 0)) throw new AppError("VALIDATION", "Wholesale price must be zero or more")
   if (f.minStock !== undefined && (!Number.isInteger(f.minStock) || f.minStock < 0)) throw new AppError("VALIDATION", "Minimum stock must be a whole number")
 
+  // A shop that sells cloth by the meter keeps each article + colour as ONE product holding total meters (no than lengths).
+  const old0 = f.id ? (db.prepare("SELECT unit FROM variants WHERE id = ?").get(f.id) as { unit: string } | undefined) : undefined
+  const meterStock = old0 ? old0.unit === "meter" : isFlagEnabled(db, "meter") && isFlagEnabled(db, "than")
+  if (meterStock) {
+    // the price of one meter must be whole rupees so that quantity x price stays exact to the paisa
+    ratePerCm(f.salePrice)
+    if (f.wholesalePrice != null) ratePerCm(f.wholesalePrice)
+    f = { ...f, lengths: [], length: undefined, size: undefined, unit: "meter" }
+  }
+
   const lens = (f.lengths ?? []).map((l) => {
     if (l.qty !== undefined && (!Number.isInteger(l.qty) || l.qty < 0 || l.qty > 1_000_000)) throw new AppError("VALIDATION", "Thans must be a whole number")
     return { tenths: toTenths(l.length), qty: l.qty ?? 0 }
@@ -179,7 +190,7 @@ export function saveProduct(db: DB, actor: Actor, f: ProductForm): number {
     if (!itemId) itemId = Number(db.prepare("INSERT INTO items(company_id, category_id, name) VALUES (?,?,?)").run(companyId, categoryId, article).lastInsertRowid)
     else if (categoryId) db.prepare("UPDATE items SET category_id = ? WHERE id = ?").run(categoryId, itemId)
 
-    const vals = [clean(f.sku), clean(f.barcode), ensureColour(db, f.color), clean(f.design), sizeText, f.unit?.trim() || "piece", f.purchasePrice, f.salePrice, f.wholesalePrice ?? null, f.minStock ?? 0] as const
+    const vals = [clean(f.sku), clean(f.barcode), ensureColour(db, f.color), clean(f.design), sizeText, f.unit?.trim() || "piece", f.purchasePrice, f.salePrice, f.wholesalePrice ?? null, (f.minStock ?? 0) * (meterStock ? CM_PER_M : 1)] as const
     let id: number
     if (f.id) {
       const old = db.prepare("SELECT length_tenths FROM variants WHERE id = ?").get(f.id) as { length_tenths: number | null } | undefined
@@ -203,6 +214,11 @@ export function saveProduct(db: DB, actor: Actor, f: ProductForm): number {
         }
         // lengths without stock are still created, so they can be chosen later
         for (const l of lens) variantForLength(db, id, l.tenths)
+      } else if (meterStock && f.openingQty && f.openingQty > 0) {
+        // opening meters: the exact value is meters x cost per meter, to the paisa
+        const cm = toCm(f.openingQty)
+        const costM = f.openingCost ?? f.purchasePrice
+        postMovement(db, { variantId: id, qtyDelta: cm, unitCost: Math.round(costM / CM_PER_M), value: Math.round((costM * cm) / CM_PER_M), type: "opening", sourceType: "opening", userId: actor.userId, ts: new Date().toISOString() })
       } else if (f.openingQty && f.openingQty > 0) {
         postMovement(db, { variantId: id, qtyDelta: f.openingQty, unitCost: tenths === null ? (f.openingCost ?? f.purchasePrice) : perThan(f.openingCost ?? f.purchasePrice, tenths), type: "opening", sourceType: "opening", userId: actor.userId, ts: new Date().toISOString() })
       }
@@ -242,7 +258,7 @@ export function saveProductColors(db: DB, actor: Actor, f: ColoursForm): { creat
     const name = (c.color ?? "").trim().replace(/\s+/g, " ")
     if (!name) throw new AppError("VALIDATION", "A colour name is empty")
     if (name.length > 60) throw new AppError("VALIDATION", `Colour name is too long: ${name.slice(0, 20)}…`)
-    if (c.openingQty !== undefined && (!Number.isInteger(c.openingQty) || c.openingQty < 0 || c.openingQty > 1_000_000)) throw new AppError("VALIDATION", `Opening stock for ${name} must be a whole number up to 1,000,000`)
+    if (c.openingQty !== undefined && !(isFlagEnabled(db, "meter") && isFlagEnabled(db, "than") && Number.isFinite(c.openingQty) && c.openingQty >= 0 && c.openingQty <= 1_000_000) && (!Number.isInteger(c.openingQty) || c.openingQty < 0 || c.openingQty > 1_000_000)) throw new AppError("VALIDATION", `Opening stock for ${name} must be a whole number up to 1,000,000`)
     const key = name.toLowerCase()
     if (seen.has(key)) throw new AppError("VALIDATION", `The colour "${name}" is listed twice`)
     seen.add(key)

@@ -8,7 +8,7 @@ import { addAccountEntry, addLedgerEntry } from "./posting"
 import { staffForBill } from "./staff"
 import { assertNumberChangeAllowed, isFlagEnabled, resolveTimestamp } from "./policy"
 import { customerBalance } from "./queries"
-import { perThan } from "./meters"
+import { perThan, ratePerCm } from "./meters"
 
 export interface SaleLineInput {
   variantId: number
@@ -157,10 +157,10 @@ export function postSale(db: DB, actor: Actor, input: SaleInput): SaleResult {
 
     // ----- price lines -----
     const lines = input.lines.map((l) => {
-      if (!Number.isInteger(l.qty) || l.qty <= 0) throw new AppError("VALIDATION", "Quantity must be a whole number greater than zero")
+      if (!Number.isInteger(l.qty) || l.qty <= 0) throw new AppError("VALIDATION", "Quantity must be greater than zero (meters have at most two decimals)")
       const v = db
-        .prepare("SELECT id, sale_price, wholesale_price, size_label, length_tenths, active FROM variants WHERE id = ?")
-        .get(l.variantId) as { id: number; sale_price: number; wholesale_price: number | null; size_label: string | null; length_tenths: number | null; active: number } | undefined
+        .prepare("SELECT id, sale_price, wholesale_price, size_label, length_tenths, unit, active FROM variants WHERE id = ?")
+        .get(l.variantId) as { id: number; sale_price: number; wholesale_price: number | null; size_label: string | null; length_tenths: number | null; unit: string; active: number } | undefined
       if (!v) throw new AppError("NOT_FOUND", `Variant ${l.variantId} not found`)
       if (!v.active) throw new AppError("INVALID_STATE", `Variant ${l.variantId} is inactive`)
       const standard = defaultRate(db, v)
@@ -169,8 +169,10 @@ export function postSale(db: DB, actor: Actor, input: SaleInput): SaleResult {
       if (typed <= 0) throw new AppError("VALIDATION", "Enter the rate for every item")
       // with no fixed price on the product, the rate typed on the bill is the price, not an override
       if (standard > 0 && typed !== standard) requirePermission(actor, "sale.price_override")
-      const rate = v.length_tenths === null ? typed : perThan(typed, v.length_tenths)
-      const rateM = v.length_tenths === null ? null : typed
+      // a product kept as total meters: the quantity is whole centimeters and the rate is the price of one centimeter
+      const byMeter = v.unit === "meter"
+      const rate = byMeter ? ratePerCm(typed) : v.length_tenths === null ? typed : perThan(typed, v.length_tenths)
+      const rateM = byMeter || v.length_tenths !== null ? typed : null
       const gross = lineAmount(rate, l.qty)
       const discount = l.discount ?? 0
       if (!Number.isSafeInteger(discount) || discount < 0 || discount > gross) throw new AppError("VALIDATION", "Invalid line discount")

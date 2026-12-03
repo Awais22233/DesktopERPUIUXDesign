@@ -8,6 +8,8 @@ import { loadDraft, saveDraft } from "./drafts"
 import { api } from "./backend"
 import { billRows, breakdown, fmtM, lineGross, metersOf } from "@shared/meters"
 const lk = (c: { uid?: string; productId: string }) => c.uid ?? c.productId
+/** A bill where some line is sold by the meter (a cloth shop): its quantity column is headed "Meters". */
+const r0Unit = (lines?: CartItem[]) => !!lines?.some((l) => l.unit === "m")
 
 /** One product (article + colour) is shown once, with a chip per length it is held in: "20 m × 5". */
 /** Sold by the meter: it has a length, or it is a cloth product that has never been stocked or given a size (its length comes with the first purchase). */
@@ -194,14 +196,16 @@ export function SalesWorkspace({
   function addProduct(p: Product, newLength = false) {
     known.current.set(p.id, p)
     if (!purchase && p.stock === 0) return
-    const meter = byTheMeter(p, isEnabled("than"))
+    // a product kept as total meters: sold in any number of meters, bought in thans with the length typed on the line
+    const inMeters = p.unit === "meter"
+    const meter = inMeters ? purchase : byTheMeter(p, isEnabled("than"))
     if (meter && p.length == null) newLength = true
     const uid = meter ? (newLength ? `${p.id}@new${Date.now()}` : `${p.id}@${p.length}`) : undefined
     // functional update: a fast scan right after a save must never work from an old copy of the cart
     setCart((cur) =>
       cur.some((c) => lk(c) === (uid ?? p.id))
         ? cur.map((c) => (lk(c) === (uid ?? p.id) ? { ...c, qty: c.qty + 1 } : c))
-        : [...cur, { productId: p.id, uid, name: p.name, color: p.color, size: p.size, ...(meter ? { length: newLength ? 0 : p.length! } : {}), qty: 1, rate: (meter ? cur.find((c) => c.name === p.name && c.length !== undefined && c.rate > 0)?.rate : undefined) ?? (purchase ? p.purchasePrice : p.price), discount: 0 }],
+        : [...cur, { productId: p.id, uid, name: p.name, color: p.color, size: p.size, ...(meter ? { length: newLength ? 0 : p.length! } : {}), ...(inMeters && !purchase ? { unit: "m" as const } : {}), qty: 1, rate: (meter ? cur.find((c) => c.name === p.name && c.length !== undefined && c.rate > 0)?.rate : undefined) ?? (purchase ? p.purchasePrice : p.price), discount: 0 }],
     )
     setError("")
     // a wholesaler quotes each customer a rate of their own: start from what this customer paid last time
@@ -230,8 +234,11 @@ export function SalesWorkspace({
   async function saveBill(print: boolean): Promise<boolean> {
     if (!party) return fail(`Select a ${purchase ? "supplier" : "party"} before saving.`)
     if (!cart.length) return fail("Add at least one product to the invoice.")
-    if (cart.some((c) => c.qty <= 0 || !Number.isInteger(c.qty) || c.rate < 0 || c.discount < 0 || c.discount > lineGross(c)))
-      return fail(`Check quantities, rates and discounts. ${L.units} must be whole numbers.`)
+    // meters on a bill may have two decimals (3.25 m); everything else is counted in whole numbers
+    const wholeQty = (c: CartItem) => (c.unit === "m" ? c.qty > 0 && Math.abs(c.qty * 100 - Math.round(c.qty * 100)) < 1e-6 : Number.isInteger(c.qty))
+    if (cart.some((c) => c.qty <= 0 || !wholeQty(c) || c.rate < 0 || c.discount < 0 || c.discount > lineGross(c)))
+      return fail(cart.some((c) => c.unit === "m") ? "Check quantities, rates and discounts. Meters can have at most two decimals, e.g. 3.25." : `Check quantities, rates and discounts. ${L.units} must be whole numbers.`)
+    if (cart.some((c) => c.unit === "m" && !Number.isInteger(c.rate))) return fail("The price of a meter must be in whole rupees, e.g. 450.")
     if (purchase && cart.some((c) => c.length !== undefined && !(c.length > 0))) return fail("Enter the length (meters) of every than.")
     if (cart.some((c) => c.length !== undefined && Math.abs(c.length * 10 - Math.round(c.length * 10)) > 1e-6)) return fail("Length can have only one decimal, e.g. 44.5.")
     if (!purchase && cart.some((c) => !(c.rate > 0))) return fail("Enter the rate for every item.")
@@ -491,8 +498,8 @@ export function SalesWorkspace({
                     <th>{L.size}</th>
                     {batchOn && <th>Batch</th>}
                     {batchOn && isEnabled("expiry") && <th>Expiry</th>}
-                    <th>Qty</th>
-                    <th>{cart.some((c) => c.length !== undefined) ? "Rate / meter" : L.rate}</th>
+                    <th>{cart.some((c) => c.unit === "m") ? "Meters" : "Qty"}</th>
+                    <th>{cart.some((c) => c.length !== undefined || c.unit === "m") ? "Rate / meter" : L.rate}</th>
                     <th>Discount</th>
                     <th className="align-right">Amount</th>
                     <th />
@@ -507,6 +514,11 @@ export function SalesWorkspace({
                           <span>
                             {c.color} · {c.productId}
                           </span>
+                          {c.unit === "m" ? (
+                            <span className="meter-line">
+                              {c.qty} m × {money(c.rate)} / m
+                            </span>
+                          ) : null}
                           {c.length ? (
                             <span className="meter-line">
                               {c.qty} × {fmtM(c.length)} m = {fmtM(metersOf(c))} m
@@ -545,8 +557,8 @@ export function SalesWorkspace({
                         <Input
                           aria-label={`Quantity of ${c.name}`}
                           type="number"
-                          min="1"
-                          step="1"
+                          min={c.unit === "m" ? "0.01" : "1"}
+                          step={c.unit === "m" ? "0.01" : "1"}
                           value={c.qty}
                           onChange={(e) =>
                             update(lk(c), "qty", +e.target.value)
@@ -965,7 +977,9 @@ export function EntryForm({
   const editing = !!initial?.id && (type === "party" || type === "product")
   const prod = (editing && type === "product" ? initial : undefined) as Product | undefined
   // cloth is bought and sold by the meter; an older product that only has a size text keeps working per than
-  const byMeter = isEnabled("than") && type === "product" && (!editing || prod?.length != null || !prod?.size)
+  // a cloth shop that sells by the meter keeps one product per article + colour holding total meters (no than lengths)
+  const meterProd = isEnabled("than") && isEnabled("meter") && type === "product" && (!editing || prod?.unit === "meter")
+  const byMeter = isEnabled("than") && type === "product" && !meterProd && (!editing || prod?.length != null || !prod?.size)
   const [colour, setColour] = useState(prod?.color ?? "")
   const pty = (editing && type === "party" ? initial : undefined) as Party | undefined
   const financial = type === "recovery" || type === "supplier-payment"
@@ -986,9 +1000,12 @@ export function EntryForm({
     }
     if ((type === "expense" || type === "transfer" || type === "fund") && +data.amount <= 0) return setError("Enter an amount greater than zero.")
     if (type === "transfer" && data.from === data.to) return setError("Choose two different accounts.")
+    if (meterProd && data.rate && !Number.isInteger(+data.rate)) return setError("The price of a meter must be in whole rupees, e.g. 450.")
     if (type === "adjust") {
       if (!product) return setError("Select a product.")
-      if (!Number.isInteger(+quantity) || !+quantity || product.stock + +quantity < 0) return setError("Enter a whole number adjustment that does not make stock negative.")
+      const meters = product.unit === "meter"
+      if (!+quantity || (!meters && !Number.isInteger(+quantity)) || (meters && Math.abs(+quantity * 100 - Math.round(+quantity * 100)) > 1e-6) || Math.round((product.stock + +quantity) * 100) < 0)
+        return setError(meters ? "Enter an adjustment in meters (two decimals at most) that does not make stock negative." : "Enter a whole number adjustment that does not make stock negative.")
       if (!confirm) {
         setConfirm(true)
         return
@@ -1164,7 +1181,7 @@ export function EntryForm({
               <Input
                 name="quantity"
                 type="number"
-                step="1"
+                step={product?.unit === "meter" ? "0.01" : "1"}
                 required
                 value={quantity}
                 onChange={(e) => {
@@ -1185,7 +1202,7 @@ export function EntryForm({
               <div className="confirm-notice">
                 <strong>Confirm stock adjustment?</strong>
                 <p>
-                  Stock will change from {product?.stock} to {(product?.stock || 0) + +quantity} {L.units}. This is recorded in the stock movement log with your name.
+                  Stock will change from {product?.stock} to {Math.round(((product?.stock || 0) + +quantity) * 100) / 100} {L.units}. This is recorded in the stock movement log with your name.
                 </p>
               </div>
             )}
@@ -1291,7 +1308,7 @@ export function EntryForm({
                 {multi ? "← Add a single colour instead" : "+ Add several colours at once"}
               </Button>
             )}
-            {multi && !editing && <ColourRows rows={colours} onChange={setColours} label={isEnabled("than") ? "Colours" : "Variants"} />}
+            {multi && !editing && <ColourRows rows={colours} onChange={setColours} label={isEnabled("than") ? "Colours" : "Variants"} step={meterProd ? "0.01" : "1"} />}
             <div className="form-grid">
               {!(multi && !editing) && (
                 <Field label={isEnabled("than") ? "Colour" : "Variant (colour / type)"}>
@@ -1323,7 +1340,7 @@ export function EntryForm({
                 <Field label="Than length (meters)" hint={editing ? "To add another length, buy it in a purchase." : "Optional. One decimal, e.g. 44.5. You can add more lengths when you buy."}>
                   <Input name="length" type="number" min="0.1" step="0.1" placeholder="e.g. 40" defaultValue={prod?.length ?? ""} readOnly={editing && prod?.length != null} />
                 </Field>
-              ) : (
+              ) : meterProd ? null : (
                 <Field label={L.size} hint={isEnabled("than") ? "Type it, e.g. 40 meter" : "e.g. 180 ml"}>
                   <Input name="size" list="size-list" defaultValue={prod?.size} />
                   <datalist id="size-list">
@@ -1336,20 +1353,20 @@ export function EntryForm({
             </div>
             <div className="form-grid">
               {isEnabled("profit") ? (
-                <Field label={byMeter ? "Purchase price per meter (Rs.)" : "Purchase price (Rs.)"} required>
+                <Field label={byMeter || meterProd ? "Purchase price per meter (Rs.)" : "Purchase price (Rs.)"} required>
                   <Input name="cost" type="number" min="0" step="0.01" required defaultValue={prod?.purchasePrice} />
                 </Field>
               ) : (
                 <input type="hidden" name="cost" value={prod?.purchasePrice ?? 0} />
               )}
-              <Field label={byMeter ? "Sale price per meter (Rs.)" : "Sale price (Rs.)"} hint="Optional. You can type the rate on every bill.">
-                <Input name="rate" type="number" min="0" step="0.01" defaultValue={prod?.rate} />
+              <Field label={byMeter || meterProd ? "Sale price per meter (Rs.)" : "Sale price (Rs.)"} hint={meterProd ? "Whole rupees, e.g. 450. You can type another rate on a bill." : "Optional. You can type the rate on every bill."}>
+                <Input name="rate" type="number" min="0" step={meterProd ? "1" : "0.01"} defaultValue={prod?.rate} />
               </Field>
             </div>
             <div className="form-grid">
               {!editing && !multi && !byMeter && (
                 <Field label={`Opening stock (${L.units})`} hint="Stock you already have before using the program. Valued at the purchase price.">
-                  <Input name="openingQty" type="number" min="0" step="1" placeholder="0" />
+                  <Input name="openingQty" type="number" min="0" step={meterProd ? "0.01" : "1"} placeholder="0" />
                 </Field>
               )}
               {(isEnabled("barcode") || !!prod?.barcode) && !multi && (
@@ -1384,7 +1401,7 @@ export function EntryForm({
                     <Input name="wholesale" type="number" min="0" step="0.01" defaultValue={prod?.wholesale} />
                   </Field>
                 )}
-                <Field label="Minimum stock" hint="You will be warned when stock falls to this level.">
+                <Field label={meterProd ? "Minimum stock (meters)" : "Minimum stock"} hint="You will be warned when stock falls to this level.">
                   <Input name="minStock" type="number" min="0" step="1" defaultValue={prod?.minStock ?? 0} />
                 </Field>
               </div>
@@ -1890,7 +1907,7 @@ export function InvoicePreview({
                 )}
                 <div className="rl-calc">
                   <span>
-                    {l.parts.length > 0 ? `${l.qty} thans @ ${money(l.rateM)}/m` : `${l.qty} × ${money(l.rate)}`}
+                    {l.parts.length > 0 ? `${l.qty} thans @ ${money(l.rateM)}/m` : l.unit === "m" ? `${l.qty} m × ${money(l.rate)}/m` : `${l.qty} × ${money(l.rate)}`}
                     {l.discount > 0 && ` − ${money(l.discount)}`}
                   </span>
                   <strong>{money(l.amount)}</strong>
@@ -1939,12 +1956,12 @@ export function InvoicePreview({
                 ),
               },
               { key: "size", label: L.size, render: (r) => (r.length ? `${fmtM(r.length)} m` : r.size || "—") },
-              { key: "qty", label: "Qty", right: true, render: (r) => (r.length ? `${r.qty} × ${fmtM(r.length)}` : r.qty) },
+              { key: "qty", label: r0Unit(transaction?.lines) ? "Meters" : "Qty", right: true, render: (r) => (r.length ? `${r.qty} × ${fmtM(r.length)}` : r.unit === "m" ? `${r.qty} m` : r.qty) },
               {
                 key: "rate",
                 label: "Rate",
                 right: true,
-                render: (r) => (r.length ? `${money(r.rateM ?? 0)} / m` : money(r.rate)),
+                render: (r) => (r.length ? `${money(r.rateM ?? 0)} / m` : r.unit === "m" ? `${money(r.rate)} / m` : money(r.rate)),
               },
               {
                 key: "discount",
@@ -1956,7 +1973,7 @@ export function InvoicePreview({
                 key: "total",
                 label: "Amount",
                 right: true,
-                render: (r) => money(r.qty * r.rate - r.discount),
+                render: (r) => money(Math.round((r.qty * r.rate - r.discount) * 100) / 100),
               },
             ]}
           />
@@ -2070,7 +2087,7 @@ export function InvoicePreview({
 }
 
 /** Rows of "colour name + opening stock" for adding one article in many colours at once. Pasting "Blue, Black, Maroon" makes three rows. */
-function ColourRows({ rows, onChange, label }: { rows: { name: string; qty: string }[]; onChange: (r: { name: string; qty: string }[]) => void; label: string }) {
+function ColourRows({ rows, onChange, label, step }: { rows: { name: string; qty: string }[]; onChange: (r: { name: string; qty: string }[]) => void; label: string; step?: string }) {
   function setName(i: number, value: string) {
     if (/[,\n;]/.test(value)) {
       const parts = value.split(/[,\n;]+/).map((p) => p.trim()).filter(Boolean)
@@ -2099,7 +2116,7 @@ function ColourRows({ rows, onChange, label }: { rows: { name: string; qty: stri
       {rows.map((r, i) => (
         <div className="colour-row" key={i}>
           <Input aria-label={`Colour ${i + 1}`} value={r.name} placeholder="e.g. Blue" onChange={(e) => setName(i, e.target.value)} />
-          <Input aria-label={`Opening stock of colour ${i + 1}`} type="number" min="0" step="1" value={r.qty} placeholder="Stock" onChange={(e) => onChange(rows.map((x, k) => (k === i ? { ...x, qty: e.target.value } : x)))} />
+          <Input aria-label={`Opening stock of colour ${i + 1}`} type="number" min="0" step={step ?? "1"} value={r.qty} placeholder={step === "0.01" ? "Meters" : "Stock"} onChange={(e) => onChange(rows.map((x, k) => (k === i ? { ...x, qty: e.target.value } : x)))} />
           <Button type="button" variant="ghost" className="icon-button" aria-label={`Remove colour ${i + 1}`} disabled={rows.length <= 1} onClick={() => onChange(rows.filter((_, k) => k !== i))}>
             <Trash2 size={14} />
           </Button>

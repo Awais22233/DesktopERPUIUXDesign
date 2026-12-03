@@ -40,7 +40,7 @@ export interface ProductQuery {
 
 const PRODUCT_SELECT = `
   SELECT v.*, i.name AS article, co.name AS company, COALESCE(cat.name,'') AS category, COALESCE(sl.qty,0) AS stock,
-         COALESCE(sl.avg_cost,0) AS avg_cost,
+         COALESCE(sl.avg_cost,0) AS avg_cost, COALESCE(sl.value,0) AS stock_value,
          (SELECT MIN(b.expiry_date) FROM batches b WHERE b.variant_id = v.id AND b.expiry_date IS NOT NULL
             AND (SELECT COALESCE(SUM(m.qty_delta),0) FROM stock_movements m WHERE m.batch_id = b.id) > 0) AS expiry
   FROM variants v JOIN items i ON i.id = v.item_id JOIN companies co ON co.id = i.company_id
@@ -64,14 +64,18 @@ export function mapProduct(v: Record<string, any>, wholesale: boolean): Product 
     unit: v.unit,
     barcode: v.barcode ?? "",
     sku: v.sku ?? "",
-    stock: v.stock,
+    // a product kept as total meters holds whole centimeters; people see meters
+    stock: v.unit === "meter" ? v.stock / 100 : v.stock,
     // by the meter: the average cost is kept per than, shown per meter like every other price of the product
-    cost: v.length_tenths == null ? r(v.avg_cost || v.purchase_price) : v.avg_cost ? r((v.avg_cost * 10) / v.length_tenths) : r(v.purchase_price),
+    cost:
+      v.unit === "meter"
+        ? v.stock > 0 ? r(Math.round((v.stock_value * 100) / v.stock)) : r(v.purchase_price)
+        : v.length_tenths == null ? r(v.avg_cost || v.purchase_price) : v.avg_cost ? r((v.avg_cost * 10) / v.length_tenths) : r(v.purchase_price),
     purchasePrice: r(v.purchase_price),
     rate: r(v.sale_price),
     price: r(wholesale && v.wholesale_price != null ? v.wholesale_price : v.sale_price),
     wholesale: v.wholesale_price == null ? undefined : r(v.wholesale_price),
-    minStock: v.min_stock,
+    minStock: v.unit === "meter" ? v.min_stock / 100 : v.min_stock,
     expiry: v.expiry ?? undefined,
     active: !!v.active,
     image: v.image ?? undefined,
@@ -132,7 +136,8 @@ export interface InventorySummary {
 export function inventorySummary(db: DB): InventorySummary {
   const row = db
     .prepare(
-      `SELECT COUNT(*) AS items, COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) > 0 THEN sl.qty ELSE 0 END),0) AS units,
+      `SELECT COUNT(*) AS items, COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) > 0 AND v.unit <> 'meter' THEN sl.qty ELSE 0 END),0) AS units,
+              COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) > 0 AND v.unit = 'meter' THEN sl.qty ELSE 0 END),0) AS cm,
               COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) > 0 THEN sl.value ELSE 0 END),0) AS value,
               COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) > 0 AND v.length_tenths IS NOT NULL THEN sl.qty * v.length_tenths ELSE 0 END),0) AS tenths,
               COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) > 0 AND sl.qty <= v.min_stock THEN 1 ELSE 0 END),0) AS low,
@@ -140,8 +145,8 @@ export function inventorySummary(db: DB): InventorySummary {
               COALESCE(SUM(CASE WHEN COALESCE(sl.qty,0) <= v.min_stock THEN 1 ELSE 0 END),0) AS reorder
        FROM variants v LEFT JOIN stock_levels sl ON sl.variant_id = v.id AND sl.warehouse_id = 1 WHERE v.active = 1`,
     )
-    .get() as { items: number; units: number; tenths: number; value: number; low: number; out: number; reorder: number }
-  return { items: row.items, units: row.units, meters: row.tenths / 10, value: r(row.value), low: row.low, out: row.out, reorder: row.reorder }
+    .get() as { items: number; units: number; cm: number; tenths: number; value: number; low: number; out: number; reorder: number }
+  return { items: row.items, units: row.units, meters: Math.round(row.tenths * 10 + row.cm) / 100, value: r(row.value), low: row.low, out: row.out, reorder: row.reorder }
 }
 
 // ---------------------------------------------------------------- documents
@@ -171,14 +176,14 @@ export function docRows(db: DB, kind: "sale" | "purchase", rows: Record<string, 
   const lines = db
     .prepare(
       sale
-        ? `SELECT l.sale_id AS doc, l.variant_id, l.qty, l.rate, l.discount, l.size_label, l.length_tenths, l.rate_m, i.name AS article, v.color FROM sale_lines l JOIN variants v ON v.id = l.variant_id JOIN items i ON i.id = v.item_id WHERE l.sale_id IN (${marks}) ORDER BY l.id`
-        : `SELECT l.purchase_id AS doc, l.variant_id, l.qty, l.rate, l.discount, v.size_label, l.length_tenths, l.rate_m, i.name AS article, v.color FROM purchase_lines l JOIN variants v ON v.id = l.variant_id JOIN items i ON i.id = v.item_id WHERE l.purchase_id IN (${marks}) ORDER BY l.id`,
+        ? `SELECT l.sale_id AS doc, l.variant_id, l.qty, l.rate, l.discount, l.size_label, l.length_tenths, l.rate_m, v.unit, i.name AS article, v.color FROM sale_lines l JOIN variants v ON v.id = l.variant_id JOIN items i ON i.id = v.item_id WHERE l.sale_id IN (${marks}) ORDER BY l.id`
+        : `SELECT l.purchase_id AS doc, l.variant_id, l.qty, l.rate, l.discount, v.size_label, l.length_tenths, l.rate_m, v.unit, i.name AS article, v.color FROM purchase_lines l JOIN variants v ON v.id = l.variant_id JOIN items i ON i.id = v.item_id WHERE l.purchase_id IN (${marks}) ORDER BY l.id`,
     )
     .all(...ids) as Record<string, any>[]
   const byDoc = new Map<number, CartItem[]>()
   for (const l of lines) {
     const arr = byDoc.get(l.doc) ?? []
-    arr.push({ productId: fmtId("VAR", l.variant_id), name: `${l.article}${l.color ? " " + l.color : ""}`, color: l.color ?? "", size: l.size_label ?? "", ...(l.length_tenths ? { length: l.length_tenths / 10, rateM: r(l.rate_m ?? 0) } : {}), qty: l.qty, rate: r(l.rate), discount: r(l.discount) })
+    arr.push({ productId: fmtId("VAR", l.variant_id), name: `${l.article}${l.color ? " " + l.color : ""}`, color: l.color ?? "", size: l.size_label ?? "", ...(l.length_tenths ? { length: l.length_tenths / 10, rateM: r(l.rate_m ?? 0) } : {}), ...(l.unit === "meter" && sale ? { unit: "m" as const } : {}), qty: l.unit === "meter" && sale ? l.qty / 100 : l.qty, rate: l.unit === "meter" && sale ? r(l.rate_m ?? 0) : r(l.rate), discount: r(l.discount) })
     byDoc.set(l.doc, arr)
   }
   const pays = db
@@ -203,7 +208,7 @@ export function docRows(db: DB, kind: "sale" | "purchase", rows: Record<string, 
       partyId: fmtId(sale ? "PTY" : "SUP", x.pid),
       date: bizDate(x.ts, off),
       time: bizTime(x.ts, off),
-      items: ls.reduce((s, l) => s + l.qty, 0),
+      items: Math.round(ls.reduce((s, l) => s + l.qty, 0) * 100) / 100,
       total: r(x.total),
       paid: r(x.paid),
       method: x.paid === 0 ? "Credit" : x.paid >= x.total ? (fp?.method ?? "Cash") : "Partial",
@@ -270,7 +275,7 @@ export function listMovements(db: DB, q: { productId?: string; page?: number; pa
   const args = q.productId ? [idNumber(q.productId)] : []
   const total = (db.prepare(`SELECT COUNT(*) AS n FROM stock_movements m ${where}`).get(...args) as { n: number }).n
   const off = offsetMinutes(db)
-  const rows = (db.prepare(`SELECT m.id, m.ts, m.variant_id, m.qty_delta, m.type, m.source_type, m.source_id, m.note FROM stock_movements m ${where} ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?`).all(...args, size, offset) as Record<string, any>[]).map((m) => ({
+  const rows = (db.prepare(`SELECT m.id, m.ts, m.variant_id, CASE WHEN v.unit='meter' THEN m.qty_delta/100.0 ELSE m.qty_delta END AS qty_delta, m.type, m.source_type, m.source_id, m.note FROM stock_movements m JOIN variants v ON v.id = m.variant_id ${where} ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?`).all(...args, size, offset) as Record<string, any>[]).map((m) => ({
     id: docLabel(db, m.source_type, m.source_id) || fmtId("MOV", m.id),
     date: bizDate(m.ts, off),
     type: MOVEMENT_LABEL[m.type] ?? m.type,

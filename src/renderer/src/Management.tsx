@@ -1367,6 +1367,7 @@ export function Returns({
                     className="qty-input"
                     type="number"
                     min="0"
+                    step={l.unit === "m" ? "0.01" : undefined}
                     max={l.qty}
                     value={quantities[l.productId] || 0}
                     onChange={(e) => {

@@ -5,6 +5,7 @@ import { audit, getSetting, nextDocNo, tx } from "../db/util"
 import { addAccountEntry, addLedgerEntry } from "./posting"
 import { assertFlag, assertNumberChangeAllowed, resolveTimestamp } from "./policy"
 import { postMovement } from "./stock"
+import { isMeterVariant } from "./meters"
 import { customerBalance, supplierBalance } from "./queries"
 import { cleanInvoiceNo } from "./sales"
 
@@ -159,10 +160,10 @@ export function postOpeningAccountBalance(db: DB, actor: Actor, input: { account
   })
 }
 
-export function postOpeningStock(db: DB, actor: Actor, input: { variantId: number; qty: number; unitCost: number; ts?: string }): void {
+export function postOpeningStock(db: DB, actor: Actor, input: { variantId: number; qty: number; unitCost: number; value?: number; ts?: string }): void {
   requirePermission(actor, "stock.adjust")
   tx(db, () => {
-    postMovement(db, { variantId: input.variantId, qtyDelta: input.qty, unitCost: input.unitCost, type: "opening", sourceType: "opening", userId: actor.userId, ts: input.ts ?? new Date().toISOString() })
+    postMovement(db, { variantId: input.variantId, qtyDelta: input.qty, unitCost: input.unitCost, value: input.value, type: "opening", sourceType: "opening", userId: actor.userId, ts: input.ts ?? new Date().toISOString() })
     audit(db, actor.userId, "opening.stock", "variant", input.variantId, { qty: input.qty, unitCost: input.unitCost })
   })
 }
@@ -174,8 +175,11 @@ export function adjustStock(db: DB, actor: Actor, input: { variantId: number; qt
   tx(db, () => {
     const increase = input.qtyDelta > 0
     const type = increase ? "adjustment_in" : (input.type ?? "adjustment_out")
-    const avg = (db.prepare("SELECT avg_cost FROM stock_levels WHERE variant_id = ?").get(input.variantId) as { avg_cost: number } | undefined)?.avg_cost ?? 0
-    postMovement(db, { variantId: input.variantId, qtyDelta: input.qtyDelta, unitCost: increase ? avg : undefined, type, sourceType: "adjustment", note: input.reason, userId: actor.userId, ts: new Date().toISOString() })
+    const lvl = db.prepare("SELECT qty, avg_cost, value FROM stock_levels WHERE variant_id = ?").get(input.variantId) as { qty: number; avg_cost: number; value: number } | undefined
+    const avg = lvl?.avg_cost ?? 0
+    // centimeters are tiny, so a rounded average per centimeter would drift: meters brought back take their exact share of the value
+    const exact = increase && lvl && lvl.qty > 0 && isMeterVariant(db, input.variantId) ? Math.round((lvl.value * input.qtyDelta) / lvl.qty) : undefined
+    postMovement(db, { variantId: input.variantId, qtyDelta: input.qtyDelta, unitCost: increase ? avg : undefined, value: exact, type, sourceType: "adjustment", note: input.reason, userId: actor.userId, ts: new Date().toISOString() })
     audit(db, actor.userId, "stock.adjust", "variant", input.variantId, { qtyDelta: input.qtyDelta, reason: input.reason })
   })
 }
